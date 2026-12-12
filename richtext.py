@@ -1,4 +1,4 @@
-"""ArkStorage — разметка сообщений: !line, [btn={...}{...}], [list=...], file=, [user].
+"""ArkStorage — разметка сообщений: !line, [btn={...}{...}], [list=...], file=, icfile=, thfile=, [user].
 
 Поддерживается во всех публикациях: !post, !edit-post, !welcome, !forum.
 Компоненты persistent: работают после перезапуска бота (DynamicItem + SQLite).
@@ -36,6 +36,22 @@ FILE_REF_RE = re.compile(
     r"\[\s*file\s*=\s*([^\]\n]{1,160}?)\s*\]|(?<![\w=])file\s*=\s*([^\s\]\n]{1,160})",
     re.IGNORECASE,
 )
+# icfile=имя.png и [icfile=имя.png] — большая картинка (шапка)
+ICFILE_RE = re.compile(
+    r"\[\s*icfile\s*=\s*([^\]\n]{1,160}?)\s*\]|(?<![\w=])icfile\s*=\s*([^\s\]\n]{1,160})",
+    re.IGNORECASE,
+)
+# thfile=имя.png и [thfile=имя.png] — миниатюра в углу
+THFILE_RE = re.compile(
+    r"\[\s*thfile\s*=\s*([^\]\n]{1,160}?)\s*\]|(?<![\w=])thfile\s*=\s*([^\s\]\n]{1,160})",
+    re.IGNORECASE,
+)
+# emoji=🔥 или emoji=<:name:id>
+EMOJI_REF_RE = re.compile(
+    r"\[\s*emoji\s*=\s*([^\]\n]{1,160}?)\s*\]|(?<![\w=])emoji\s*=\s*([^\s\]\n]{1,160})",
+    re.IGNORECASE,
+)
+
 BLOCK_RE = re.compile(r"\[(btn|list)=", re.IGNORECASE)
 MENTION_RE = re.compile(r"<@!?\d+>|<@&\d+>|@everyone|@here")
 HEX_RE = re.compile(r"^#?([0-9a-fA-F]{6}|[0-9a-fA-F]{3})$")
@@ -113,15 +129,28 @@ def normalize_file_refs(text: str, names: list[str]) -> str:
         if ref.isdigit():
             idx = int(ref) - 1
             if 0 <= idx < len(names):
-                return f"file={names[idx]}"
+                prefix = "icfile" if "icfile" in match.group(0).lower() else (
+                    "thfile" if "thfile" in match.group(0).lower() else "file"
+                )
+                return f"{prefix}={names[idx]}"
         return match.group(0)
 
-    return FILE_REF_RE.sub(repl, text)
+    # Обрабатываем все три типа сразу, чтобы не сломать порядок
+    text = ICFILE_RE.sub(repl, text)
+    text = THFILE_RE.sub(repl, text)
+    text = FILE_REF_RE.sub(repl, text)
+    return text
 
 
 def referenced_files(text: str) -> set[str]:
     """Все файлы, упомянутые в тексте, включая вложенные блоки."""
-    return {_ref_name(m) for m in FILE_REF_RE.finditer(text) if _ref_name(m)}
+    refs = set()
+    for regex in (FILE_REF_RE, ICFILE_RE, THFILE_RE):
+        for m in regex.finditer(text):
+            name = _ref_name(m)
+            if name:
+                refs.add(name)
+    return refs
 
 
 # ---------------------------------------------------------------------------
@@ -147,6 +176,7 @@ class OptionSpec:
     url: Optional[str] = None
     body: str = ""
     image: Optional[str] = None    # имя файла-картинки для пункта
+    emoji: Optional[str] = None    # эмодзи для пункта
 
 
 @dataclass
@@ -250,18 +280,27 @@ def _parse_button(inner: str) -> Optional[ButtonSpec]:
     )
 
 
-def _split_option_image(text: str) -> tuple[str, Optional[str]]:
-    """'file=image.png Название' -> ('Название', 'image.png')."""
+def _split_option_icon(text: str) -> tuple[str, Optional[str], Optional[str]]:
+    """Извлекает file= или emoji= из строки названия.
+    Возвращает (очищенное_название, имя_файла, эмодзи)."""
     image: Optional[str] = None
+    emoji: Optional[str] = None
 
-    def repl(match: re.Match) -> str:
+    def file_repl(match: re.Match) -> str:
         nonlocal image
         if image is None:
             image = _ref_name(match)
         return ""
 
-    cleaned = FILE_REF_RE.sub(repl, text, count=1)
-    return cleaned.strip(" \t-—:"), image
+    def emoji_repl(match: re.Match) -> str:
+        nonlocal emoji
+        if emoji is None:
+            emoji = _ref_name(match)
+        return ""
+
+    cleaned = FILE_REF_RE.sub(file_repl, text, count=1)
+    cleaned = EMOJI_REF_RE.sub(emoji_repl, cleaned, count=1)
+    return cleaned.strip(" \t-—:"), image, emoji
 
 
 def parse_list_inner(inner: str) -> ListSpec:
@@ -342,11 +381,13 @@ def parse_list_inner(inner: str) -> ListSpec:
         if label_match:
             flush_description()
             idx = int(label_match.group(1))
-            label, image = _split_option_image(label_match.group(2))
+            label, image, emoji = _split_option_icon(label_match.group(2))
             option = ensure_option(idx)
             option.label = label or option.label
             if image:
                 option.image = image
+            if emoji:
+                option.emoji = emoji
             current = option
         elif line.strip():
             desc_buffer.append(line.strip())
@@ -531,8 +572,13 @@ class RichSelect(discord.ui.DynamicItem[discord.ui.Select], template=SEL_TOKEN_T
         options: list[discord.SelectOption] = []
         for opt in spec.options[:25]:
             emoji = None
-            if opt.image and opt.image in files_map:
+            # Приоритет: emoji= (если указан) > file= (картинка -> эмодзи приложения)
+            if opt.emoji:
+                # Discord сам распарсит <:name:id> или <a:name:id>, а юникод оставит как есть
+                emoji = discord.PartialEmoji.from_str(opt.emoji) if opt.emoji.startswith("<") else opt.emoji
+            elif opt.image and opt.image in files_map:
                 emoji = await emoji_for_image(client, opt.image, files_map[opt.image])
+
             options.append(
                 discord.SelectOption(
                     label=(opt.label or f"Вариант {opt.index}")[:100],
@@ -627,9 +673,13 @@ async def build_message(
     text, specs = parse_blocks(raw)
     text, color = extract_line_color(text)
 
-    # file=имя — файл прикрепляется именно к этому уровню сообщения
+    # Файлы, прикрепленные к сообщению (в т.ч. для эмбеда)
     built_files: list[discord.File] = []
     used: set[str] = set()
+
+    # Имена файлов для эмбеда
+    embed_image_name: Optional[str] = None
+    embed_thumb_name: Optional[str] = None
 
     def file_repl(match: re.Match) -> str:
         name = _ref_name(match)
@@ -639,6 +689,28 @@ async def build_message(
             built_files.append(discord.File(io.BytesIO(data), filename=name))
         return ""
 
+    def icfile_repl(match: re.Match) -> str:
+        nonlocal embed_image_name
+        name = _ref_name(match)
+        data = files_map.get(name)
+        if data is not None and name not in used:
+            used.add(name)
+            built_files.append(discord.File(io.BytesIO(data), filename=name))
+            embed_image_name = name
+        return ""
+
+    def thfile_repl(match: re.Match) -> str:
+        nonlocal embed_thumb_name
+        name = _ref_name(match)
+        data = files_map.get(name)
+        if data is not None and name not in used:
+            used.add(name)
+            built_files.append(discord.File(io.BytesIO(data), filename=name))
+            embed_thumb_name = name
+        return ""
+
+    text = _cleanup(ICFILE_RE.sub(icfile_repl, text))
+    text = _cleanup(THFILE_RE.sub(thfile_repl, text))
     text = _cleanup(FILE_REF_RE.sub(file_repl, text))
 
     view: Optional[discord.ui.View] = None
@@ -676,11 +748,15 @@ async def build_message(
 
     built = BuiltMessage(view=view, files=built_files, used_files=used)
 
-    if color is not None and text:
-        built.embed = discord.Embed(description=text[:4096], color=discord.Color(color))
-        if ping_mentions:
-            mentions = " ".join(dict.fromkeys(MENTION_RE.findall(text)))
-            built.content = mentions[:2000] or None
+    # ИЗМЕНЕНИЕ: Создаем эмбед, если есть цвет ИЛИ картинки, даже если текста нет
+    if color is not None or embed_image_name or embed_thumb_name:
+        built.embed = discord.Embed(description=text[:4096], color=discord.Color(color) if color else discord.Color.default())
+
+        # Вставляем картинки в эмбед, если они были указаны
+        if embed_image_name:
+            built.embed.set_image(url=f"attachment://{embed_image_name}")
+        if embed_thumb_name:
+            built.embed.set_thumbnail(url=f"attachment://{embed_thumb_name}")
     elif text:
         built.content = text[:2000]
 
